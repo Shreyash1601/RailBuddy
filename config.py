@@ -14,3 +14,6 @@ TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
 
 TWILIO_WHATSAPP_NUMBER = os.getenv("TWILIO_WHATSAPP_NUMBER")
 MY_WHATSAPP_NUMBER = os.getenv("MY_WHATSAPP_NUMBER")
+
+# Live running status (api.irctc.dev). Keep the key in .env only, never in the code.
+IRCTC_API_KEY = os.getenv("IRCTC_API_KEY")
