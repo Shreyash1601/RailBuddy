@@ -1,10 +1,13 @@
-
 import os
 from dotenv import load_dotenv
 
 load_dotenv()
 
-IRCTC_API_KEY = os.getenv("IRCTC_API_KEY")
+# The only source of vacancy data
+VACANCY_API_URL = (os.getenv("VACANCY_API_URL")
+                   or "https://railway-chart-vacancy-microservice.onrender.com").rstrip("/")
+# Needed only if the service was deployed with SERVICE_API_KEY set
+VACANCY_API_KEY = os.getenv("VACANCY_API_KEY")
 
 TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")

@@ -1,14 +1,22 @@
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, Form
-from datetime import datetime
+from fastapi import BackgroundTasks, FastAPI, Form
 
-from irctc import get_vacancy
+from formatter import format_vacancy
+from vacancy_api import VacancyAPIError, fetch_vacancy
 from whatsapp import send_whatsapp_to
 
 app = FastAPI(title="RailBuddy")
 
 # Temporary conversation state for each WhatsApp user
 user_states = {}
+
+active_searches = set()                 # users with a search in progress
+search_slot = threading.Semaphore(1)    # the service runs one search at a time
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 MENU = (
     "🚆 Welcome to RailBuddy!\n"
@@ -19,97 +27,76 @@ MENU = (
     "Reply with 1 or 2."
 )
 
-DETAILS_PROMPT = (
-    "Please enter your journey details in this format:\n\n"
-    "Train number\n"
-    "Boarding station code\n"
-    "Boarding date (YYYY-MM-DD)\n"
-    "Preferred class (ALL, 1A, 2A, 3A, SL, CC)\n\n"
-    "Example:\n"
-    "12182\n"
-    "SGO\n"
-    "2026-12-22\n"
-    "ALL"
-)
-
-VALID_CLASSES = {"ALL", "1A", "2A", "3A", "SL", "CC"}
-
-
-def format_vacancy_result(data):
-
-    train_name = data.get("trainName", "Unknown")
-    train_no = data.get("trainNumber", data.get("trainNo", "Unknown"))
-    boarding = data.get("boardingStation", "Unknown")
-
-    if data.get("code") == "TRAIN_JOURNEY_COMPLETED":
-        return (
-            "🚆 RAILBUDDY UPDATE\n\n"
-            f"Train: {train_name}\n"
-            f"Train No: {train_no}\n\n"
-            "This train journey has already completed."
-        )
-
-    chart = data.get("chartStatus") or {}
-
-    chart_prepared = chart.get(
-        "isChartPrepared",
-        data.get("isChartPrepared", False)
+def details_prompt():
+    today = datetime.now(IST).date().isoformat()
+    return (
+        "Please enter your journey details in this format:\n\n"
+        "Train number\n"
+        "Boarding station code\n"
+        "Train start date (YYYY-MM-DD): yesterday, today or tomorrow\n"
+        "Preferred class (ALL, 1A, 2A, 3A, 3E, SL, CC)\n\n"
+        "Example:\n"
+        "12182\n"
+        "SGO\n"
+        f"{today}\n"
+        "ALL"
     )
 
-    if not chart_prepared:
-        return (
-            "🚆 RAILBUDDY UPDATE\n\n"
-            f"Train: {train_name}\n"
-            f"Train No: {train_no}\n"
-            f"Boarding Station: {boarding}\n\n"
-            "The chart has not been prepared yet."
-        )
 
-    count = data.get("totalVacantBerths", 0)
-    vacancies = data.get("vacantBerths") or []
-
-    message = (
-        "🚆 RAILBUDDY VACANCY REPORT\n\n"
-        f"Train: {train_name}\n"
-        f"Train No: {train_no}\n"
-        f"Boarding Station: {boarding}\n"
-        "Chart Status: Prepared\n\n"
-        f"Total Vacant Berths: {count}\n\n"
-    )
-
-    if vacancies:
-        message += "Available berth details:\n\n"
-
-        for berth in vacancies:
-            coach = berth.get(
-                "coachName",
-                berth.get("coach", "N/A")
-            )
-
-            berth_number = berth.get(
-                "berthNumber",
-                berth.get("seatNumber", "N/A")
-            )
-
-            message += (
-                f"Coach: {coach}\n"
-                f"Berth Number: {berth_number}\n\n"
-            )
-
-    elif count > 0:
-        message += (
-            "The API reports vacant berths, "
-            "but individual berth details are unavailable."
-        )
-
-    else:
-        message += "No vacant berths reported currently."
-
-    return message
+VALID_CLASSES = {"ALL", "1A", "2A", "3A", "3E", "SL", "CC"}
 
 
 def send_menu(phone):
     send_whatsapp_to(phone, MENU)
+
+
+def failure_reply(error, station):
+    """Turn a lookup error into a message that is safe to show a passenger."""
+    status = getattr(error, "status", None)
+    text = str(error)
+    if status == 404 and "station list" in text:
+        return f"Sorry! {station} is not a boarding station for this train."
+    if status == 404 and "class" in text:
+        return "Sorry! That class is not on this train's chart. Try ALL."
+    if status == 422:
+        return "Sorry! Please check your details. The date must be yesterday, today or tomorrow."
+    if status == 429:
+        return "Sorry! The service is busy. Please try again in a few minutes."
+    return (
+        "Sorry! We couldn't get the vacancy details.\n"
+        "The chart may not be prepared yet. Please try again later."
+    )
+
+
+def run_lookup(phone, train_no, station, journey_date, travel_class):
+    """Ask the vacancy service and send the answer on WhatsApp. Runs in a worker thread."""
+    try:
+        with search_slot:
+            data = fetch_vacancy(train_no, journey_date, station, travel_class)
+
+        for number, message in enumerate(format_vacancy(data)):
+            if number:
+                time.sleep(3)  # keeps the parts in order and within Twilio's sandbox rate
+            send_whatsapp_to(phone, message)
+
+    except Exception as error:
+        print("RailBuddy error:", str(error))
+
+        try:
+            reply = failure_reply(error, station) if isinstance(error, VacancyAPIError) else (
+                "Sorry! Something went wrong. Please try again."
+            )
+            send_whatsapp_to(phone, reply)
+        except Exception as send_error:
+            print("WhatsApp sending error:", str(send_error))
+
+    finally:
+        active_searches.discard(phone)
+
+        try:
+            send_menu(phone)
+        except Exception as send_error:
+            print("WhatsApp sending error:", str(send_error))
 
 
 @app.get("/")
@@ -122,6 +109,7 @@ async def home():
 
 @app.post("/whatsapp")
 async def whatsapp_webhook(
+    background_tasks: BackgroundTasks,
     From: str = Form(...),
     Body: str = Form(...)
 ):
@@ -142,7 +130,7 @@ async def whatsapp_webhook(
         # Menu option 1
         elif choice == "1":
             user_states[phone] = "awaiting_details"
-            send_whatsapp_to(phone, DETAILS_PROMPT)
+            send_whatsapp_to(phone, details_prompt())
 
         # Menu option 2
         elif choice == "2":
@@ -167,7 +155,7 @@ async def whatsapp_webhook(
             ]
 
             if len(details) != 4:
-                send_whatsapp_to(phone, DETAILS_PROMPT)
+                send_whatsapp_to(phone, details_prompt())
                 return {"status": "invalid_format"}
 
             train_no, station, journey_date, travel_class = details
@@ -175,7 +163,7 @@ async def whatsapp_webhook(
             travel_class = travel_class.upper()
             station = station.upper()
 
-            if not train_no.isdigit():
+            if not (train_no.isdigit() and len(train_no) == 5):
                 send_whatsapp_to(
                     phone,
                     "Invalid train number. Please try again."
@@ -185,7 +173,7 @@ async def whatsapp_webhook(
             if travel_class not in VALID_CLASSES:
                 send_whatsapp_to(
                     phone,
-                    "Invalid class. Choose ALL, 1A, 2A, 3A, SL or CC."
+                    "Invalid class. Choose ALL, 1A, 2A, 3A, 3E, SL or CC."
                 )
                 return {"status": "invalid_class"}
 
@@ -198,31 +186,30 @@ async def whatsapp_webhook(
                 )
                 return {"status": "invalid_date"}
 
+            if phone in active_searches:
+                send_whatsapp_to(
+                    phone,
+                    "Your last search is still running. Please wait."
+                )
+                return {"status": "busy"}
+
             send_whatsapp_to(
                 phone,
                 "🔍 Fetching vacancy information...\n"
-                "Please wait."
+                "This can take up to 3 minutes."
             )
 
-            data = get_vacancy(
-                train_no=train_no,
-                boarding_station=station,
-                journey_date=journey_date,
-                travel_class=travel_class
-            )
-
-            if not data.get("success") and data.get("code") != "TRAIN_JOURNEY_COMPLETED":
-                raise Exception(
-                    data.get("message", "Vacancy API request failed")
-                )
-
-            result = format_vacancy_result(data)
-
-            send_whatsapp_to(phone, result)
-
-            # Return passenger to main menu
+            # Reply to Twilio now; the search runs after this response.
+            active_searches.add(phone)
             user_states[phone] = "menu"
-            send_menu(phone)
+            background_tasks.add_task(
+                run_lookup,
+                phone,
+                train_no,
+                station,
+                journey_date,
+                travel_class
+            )
 
         # Unknown input
         else:
